@@ -1,125 +1,133 @@
 # curl-delay-server
 
-A minimal Express.js server built for `curl` testing.
-
-**Key behaviour:** Every **100th request** triggers a **2–5 second random delay**.  
-That delay applies to the 100th request **and the next 2 subsequent requests** (3 total).
+An Express.js server for `curl` testing with **configurable interval slowdowns** and **per-phase delay simulation**.
 
 ---
 
-## Endpoints
+## How It Works
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/` | Health check + hint text |
-| `GET` | `/ping` | Minimal liveness check |
-| `GET` | `/stats` | View counters (total reqs, slowdown window, next slowdown) |
-| `POST` | `/echo` | Echo back body + headers |
-| `GET` | `/delay-test?ms=N` | Add an extra N-ms delay on top of middleware |
+The interval is part of the URL — just change the number:
 
-Every response includes:
-```json
-{
-  "request_number": 42,
-  "delayed": false,
-  "delay_ms": 0
-}
+```bash
+# Slow on every 100th request → 100, 200, 300 ...
+curl https://your-app.onrender.com/100/ping
+
+# Slow on every 250th request → 250, 500, 750 ...
+curl https://your-app.onrender.com/250/ping
+
+# Slow on every 50th request → 50, 100, 150 ...
+curl https://your-app.onrender.com/50/ping
 ```
+
+Each interval has its own **independent counter** — `/100/ping` and `/250/ping` don't affect each other.
+
+On every Nth request, a **2–5 second random delay** is applied to that request **and the next 2** (3 total).
+
+---
+
+## All Routes
+
+### Global
+| Method | Route | Description |
+|--------|-------|-------------|
+| GET | `/` | Status + usage guide |
+| GET | `/stats` | Overview of all active intervals |
+| POST | `/echo` | Echo body + headers back |
+
+### Per-Interval  (replace `:interval` with any number e.g. 100, 250, 500)
+| Method | Route | Description |
+|--------|-------|-------------|
+| GET | `/:interval/ping` | Main test — counts requests, triggers delay |
+| GET | `/:interval/stats` | Counter, next trigger, triggers so far |
+| DELETE | `/:interval/reset` | Reset that interval's counter to 0 |
+| GET | `/:interval/delay/ttfb?ms=N` | TTFB delay + interval slowdown |
+| GET | `/:interval/delay/body?ms=N&chunks=N` | Slow chunked body + interval slowdown |
 
 ---
 
 ## curl Examples
 
 ```bash
-# Basic ping
-curl https://your-app.onrender.com/ping
+# Ping with interval=100
+curl https://your-app.onrender.com/100/ping
 
-# Check server stats
+# Check stats for interval=250
+curl https://your-app.onrender.com/250/stats
+
+# See all active intervals
 curl https://your-app.onrender.com/stats
 
-# Echo a POST body
-curl -X POST https://your-app.onrender.com/echo \
-  -H "Content-Type: text/plain" \
-  -d "hello world"
+# Reset interval=100 counter
+curl -X DELETE https://your-app.onrender.com/100/reset
 
-# Measure response time (add -w flag)
-curl -o /dev/null -s -w "Total: %{time_total}s\n" https://your-app.onrender.com/ping
+# Measure TTFB with interval=100
+curl -o /dev/null -s -w "TTFB: %{time_starttransfer}s\n" \
+  "https://your-app.onrender.com/100/delay/ttfb?ms=3000"
 
-# Simulate 105 requests to trigger + observe the delay window
+# Slow body drip with interval=250
+curl -o /dev/null -s -w "TTFB: %{time_starttransfer}s | Total: %{time_total}s\n" \
+  "https://your-app.onrender.com/250/delay/body?ms=300&chunks=10"
+
+# Watch the 100th-request slowdown — run 105 requests
 for i in $(seq 1 105); do
-  curl -s -o /dev/null -w "req $i — %{time_total}s\n" https://your-app.onrender.com/ping
+  printf "req %3d — " $i
+  curl -o /dev/null -s -w "%{time_total}s\n" https://your-app.onrender.com/100/ping
+done
+
+# Run 260 requests and watch 250th trigger
+for i in $(seq 1 260); do
+  printf "req %3d — " $i
+  curl -o /dev/null -s -w "%{time_total}s\n" https://your-app.onrender.com/250/ping
 done
 ```
 
 ---
 
-## Deploy (Free Platforms)
-
-### Option 1 — Render.com (Recommended, zero config)
-
-1. Push this folder to a GitHub repo
-2. Go to [render.com](https://render.com) → **New Web Service**
-3. Connect your repo — Render auto-detects `render.yaml`
-4. Click **Deploy** — free tier, sleeps after inactivity
-
-### Option 2 — Railway.app
-
-1. Push to GitHub
-2. Go to [railway.app](https://railway.app) → **New Project → Deploy from GitHub**
-3. Select repo — Railway detects `package.json` automatically
-4. Free $5/month credit included
-
-### Option 3 — Fly.io
+## Response Example
 
 ```bash
-# Install flyctl, then:
-fly launch          # auto-detects Dockerfile
-fly deploy
+curl https://your-app.onrender.com/100/ping
+```
+```json
+{
+  "pong": true,
+  "interval": 100,
+  "request_number": 100,
+  "delayed": true,
+  "delay_ms": 3421,
+  "next_slowdown_in": 100,
+  "timestamp": "2026-04-19T12:00:00.000Z"
+}
 ```
 
-### Option 4 — Local
+---
+
+## Phase Delay Notes
+
+| Phase | Server-controllable? | Notes |
+|-------|----------------------|-------|
+| DNS | ❌ client-side | `/delay/dns` adds equivalent total-time delay |
+| TLS Handshake | ❌ pre-Express | `/delay/handshake` adds equivalent TTFB delay |
+| TTFB | ✅ | Delay before `res.write()` |
+| Body transfer | ✅ | Chunked streaming with sleep between chunks |
+
+---
+
+## Deploy Free on Render.com
+
+1. Push this repo to GitHub
+2. Go to [render.com](https://render.com) → **New Web Service** → connect repo
+3. `render.yaml` is auto-detected → click **Deploy**
+4. Your URL: `https://curl-delay-server.onrender.com`
+
+**Keep alive:** Use [cron-job.org](https://cron-job.org) — ping `/:interval/ping` every 5 minutes (free tier sleeps after 15 min of inactivity).
+
+---
+
+## Local Run
 
 ```bash
 npm install
 npm start
-# Server on http://localhost:3000
-```
-
----
-
-## Delay Logic (how it works)
-
-```
-totalRequests++
-
-if (totalRequests % 100 === 0):
-    slowdownRemaining = 3          ← arm the window
-
-if (slowdownRemaining > 0):
-    sleep(random 2000–5000 ms)
-    slowdownRemaining--            ← counts down: 3 → 2 → 1 → 0
-```
-
-Requests **100, 101, 102** are slow. Request **103** is normal again.  
-Then requests **200, 201, 202** are slow. And so on.
-
-The counter is **in-memory** — it resets on server restart.
-
----
-
-## Local Test Script
-
-```bash
-#!/bin/bash
-BASE="http://localhost:3000"
-for i in $(seq 98 103); do
-  echo -n "Simulating to req $i... "
-  # warm up to req 98 silently
-done
-
-# Just watch requests 98–103 closely:
-for i in $(seq 1 6); do
-  TIME=$(curl -o /dev/null -s -w "%{time_total}" $BASE/ping)
-  echo "Request: $(curl -s $BASE/stats | grep -o '"current_request":[0-9]*') — ${TIME}s"
-done
+# Server running at http://localhost:3000
 ```
